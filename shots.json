@@ -1,0 +1,8 @@
+{
+  "screenshots": [
+    {"file": "screenshots/1-cover.jpg", "scene": "?shot=cover", "shows": "HIGH TIDE: sailing a boat down a flooded Harbor Town street past rooftops, a reef shark in the canal, quest route, tide gauge, minimap"},
+    {"file": "screenshots/2-lowtide.jpg", "scene": "?shot=lowtide", "shows": "LOW TIDE: walking the exposed seabed streets of the Drowned City, ruins, loot chest, creatures"},
+    {"file": "screenshots/3-boss.jpg", "scene": "?shot=boss", "shows": "Boss fight against Pearl Mother at high tide from a boat, boss HP bar, projectiles mid-flight"},
+    {"file": "screenshots/4-map.jpg", "scene": "?shot=map", "shows": "Full map panel: 9 regions, 12 landmarks, tide bells, gold quest route"}
+  ]
+}
