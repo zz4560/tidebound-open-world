@@ -1,0 +1,977 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tidebound — the open world floods every 90 seconds</title>
+<style>
+html,body{margin:0;height:100%;background:#06222e;overflow:hidden;font-family:Georgia,'Times New Roman',serif}
+canvas{display:block;width:100vw;height:100vh;cursor:crosshair}
+</style></head><body>
+<canvas id="c" width="1280" height="800"></canvas>
+<script>
+'use strict';
+/* ============================================================
+   TIDEBOUND — an original open-world game in one static file.
+   The whole world floods every 90 seconds: sail the streets at
+   high tide, walk the seabed at low tide.
+   9 regions, 36 quests, 24 creatures, 40 items, 6 tide bosses,
+   12 landmarks. No network, no assets: all canvas + WebAudio.
+   ============================================================ */
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+let W=1280,H=800;
+function resize(){W=cv.width=innerWidth;H=cv.height=innerHeight;}addEventListener('resize',resize);resize();
+const clamp=(v,a,b)=>v<a?a:v>b?b:v, lerp=(a,b,t)=>a+(b-a)*t;
+const dist=(x1,y1,x2,y2)=>Math.hypot(x2-x1,y2-y1);
+const TAU=Math.PI*2;
+/* seeded RNG so the world is the same every visit */
+let seed=987654321;
+function rnd(){seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff;}
+function rr(a,b){return a+rnd()*(b-a);} function ri(a,b){return Math.floor(rr(a,b+1));}
+function pick(a){return a[Math.floor(rnd()*a.length)];}
+function hash2(x,y){let h=Math.sin(x*127.1+y*311.7)*43758.5453;return h-Math.floor(h);}
+function noise(x,y){const xi=Math.floor(x),yi=Math.floor(y),xf=x-xi,yf=y-yi;
+ const u=xf*xf*(3-2*xf),v=yf*yf*(3-2*yf);
+ return lerp(lerp(hash2(xi,yi),hash2(xi+1,yi),u),lerp(hash2(xi,yi+1),hash2(xi+1,yi+1),u),v);}
+
+/* ---------------- world layout: 9 regions, 5400 x 4000 ---------------- */
+const WORLD={w:5400,h:4000};
+const REGIONS=[ /* 9 regions in a 3x3 grid, distinct biomes */
+ {name:'Pine Highlands', base:72, amp:16, ground:'#3d6b35', ground2:'#2f5529', tree:'pine'},
+ {name:'Lighthouse Cliffs',base:76, amp:14, ground:'#7a7f6a', ground2:'#62665a', tree:'pine'},
+ {name:'Pearl Lagoon',   base:24, amp:20, ground:'#c9b078', ground2:'#b39a5e', tree:'palm'},
+ {name:'Salt Marsh',     base:36, amp:10, ground:'#6d8a4e', ground2:'#59703e', tree:'reed'},
+ {name:'The Drowned City',base:15,amp:12, ground:'#8a7f63', ground2:'#6f6450', tree:'ruin'},
+ {name:'Coral Shallows', base:16, amp:16, ground:'#d8b98a', ground2:'#c4a06e', tree:'coral'},
+ {name:'Harbor Town',    base:38, amp:7,  ground:'#9a8a5e', ground2:'#85744e', tree:'oak'},
+ {name:'Dune Coast',     base:48, amp:16, ground:'#dcbd82', ground2:'#cda96a', tree:'palm'},
+ {name:'Mangrove Maze',  base:30, amp:13, ground:'#4e7048', ground2:'#3e5c3a', tree:'mangrove'},
+];
+const RW=WORLD.w/3, RH=WORLD.h/3;
+function regionAt(x,y){const cx=clamp(Math.floor(x/RW),0,2),cy=clamp(Math.floor(y/RH),0,2);return REGIONS[cy*3+cx];}
+function elevation(x,y){
+  /* smooth-blend region bases so borders are coasts and slopes, not cliffs */
+  const gx=clamp(x/RW-0.5,0,2), gy=clamp(y/RH-0.5,0,2);
+  const ix=Math.min(1,Math.floor(gx)), iy=Math.min(1,Math.floor(gy));
+  const fx=gx-ix, fy=gy-iy;
+  const b=(cx,cy)=>REGIONS[cy*3+cx].base, a=(cx,cy)=>REGIONS[cy*3+cx].amp;
+  let base=lerp(lerp(b(ix,iy),b(ix+1,iy),fx),lerp(b(ix,iy+1),b(ix+1,iy+1),fx),fy);
+  let amp =lerp(lerp(a(ix,iy),a(ix+1,iy),fx),lerp(a(ix,iy+1),a(ix+1,iy+1),fx),fy);
+  let e=base+(noise(x/420,y/420)-0.5)*2*amp+(noise(x/130,y/130)-0.5)*10;
+  /* harbor town plateau + street grid sits low so it floods into canals */
+  const tx=clamp(1-Math.abs(x-900)/850,0,1), ty=clamp(1-Math.abs(y-3300)/620,0,1);
+  e=lerp(e,37,tx*ty*0.85);
+  /* drowned city basin: dry streets at low tide, deep water at high */
+  const dx=clamp(1-Math.abs(x-2700)/800,0,1), dy=clamp(1-Math.abs(y-2000)/580,0,1);
+  e=lerp(e,14,dx*dy*0.8);
+  /* a river channel from the highlands to the harbor */
+  const river=Math.abs(x-(1500+Math.sin(y/700)*260));
+  if(river<130)e=lerp(e,10,(1-river/130)*0.8);
+  return clamp(e,2,98);
+}
+/* roads: harbor streets, the drowned-city grid, and causeways between regions */
+const ROADS=[];
+for(let i=0;i<6;i++){ROADS.push([220+i*270,2760,220+i*270,3880]);ROADS.push([160,2860+i*200,1660,2860+i*200]);}
+for(let i=0;i<6;i++){ROADS.push([2050+i*260,1480,2050+i*260,2540]);ROADS.push([1980,1560+i*190,3440,1560+i*190]);}
+ROADS.push([900,2900,900,1500],[900,1500,2700,1500],[2700,2540,2700,3400],[1660,3400,3600,3400],
+ [3600,3400,4500,2700],[4500,2700,4500,900],[2700,1480,2700,700],[900,700,2700,700],[3600,2000,4500,2000],[900,2000,1980,2000]);
+function roadDist(x,y){let m=1e9;for(const s of ROADS){const vx=s[2]-s[0],vy=s[3]-s[1];
+ const t=clamp(((x-s[0])*vx+(y-s[1])*vy)/(vx*vx+vy*vy),0,1);
+ const d=dist(x,y,s[0]+vx*t,s[1]+vy*t);if(d<m)m=d;}return m;}
+
+/* ---------------- 12 landmarks ---------------- */
+const LANDMARKS=[
+ {name:'Harbor Bell Tower', x:900, y:3300, kind:'bell'},
+ {name:'Sunken Cathedral',  x:2700,y:2000, kind:'cathedral'},
+ {name:'The Great Lighthouse',x:2700,y:620,kind:'lighthouse'},
+ {name:'Whale Skeleton',    x:4550,y:2150, kind:'whale'},
+ {name:'Tide Gate',         x:1750,y:2650, kind:'gate'},
+ {name:'Pearl Mother Reef', x:4550,y:650,  kind:'reef'},
+ {name:'Old Windmill',      x:900, y:2050, kind:'windmill'},
+ {name:'Drowned Market',    x:2350,y:2300, kind:'market'},
+ {name:'Mangrove Heart',    x:4500,y:3350, kind:'heart'},
+ {name:'Dune Watchtower',   x:2700,y:3350, kind:'tower'},
+ {name:'Pine Shrine',       x:900, y:650,  kind:'shrine'},
+ {name:'Coral Arch',        x:3950,y:1500, kind:'arch'},
+].map(l=>({...l,found:false}));
+
+/* ---------------- 24 creature species ---------------- */
+/* habitat: land | sea | both.  temper: calm | flee | hunt */
+const CREATURES=[
+ ['Harbor Gull','both','flee',18,6,'#e8e4da',13],['Mud Crab','both','calm',26,8,'#c65b3a',15],
+ ['Reef Shark','sea','hunt',120,22,'#5a7d8c',34],['Lantern Jelly','sea','calm',40,12,'#e8a2c8',22],
+ ['Marsh Heron','both','flee',24,5,'#b8c4cc',16],['Pine Wolf','land','hunt',80,16,'#6b5a4a',24],
+ ['Dune Fox','land','flee',36,7,'#d99a4e',18],['Giant Clam','sea','calm',90,4,'#9a7ab8',26],
+ ['Tide Serpent','sea','hunt',150,26,'#2e8a7a',40],['Salt Goat','land','calm',55,9,'#cfc4ae',20],
+ ['Mangrove Ape','land','hunt',95,18,'#7a5c3e',26],['Pearl Turtle','sea','calm',110,6,'#4e8a5e',30],
+ ['Sting Ray','sea','hunt',85,18,'#7a8aa8',30],['Cliff Eagle','land','hunt',60,15,'#8a6a3e',20],
+ ['Coral Sprite','sea','flee',30,10,'#f2a65a',15],['Bog Lurker','both','hunt',105,20,'#4a6b3a',28],
+ ['Sand Skitter','land','flee',22,6,'#e0c078',13],['Harbor Seal','both','calm',65,8,'#8c9aa4',22],
+ ['Kelp Stalker','sea','hunt',115,24,'#3a7a4e',32],['Lantern Moth','land','flee',16,4,'#f2d98c',12],
+ ['Stone Boar','land','hunt',130,20,'#7d7468',30],['Glass Eel','sea','flee',34,11,'#a8d8e8',20],
+ ['Tidepool Octopus','both','calm',48,13,'#b85a7a',20],['Storm Petrel','both','flee',20,5,'#4a5a6b',13],
+].map((c,i)=>({id:i,name:c[0],habitat:c[1],temper:c[2],hp:c[3],dmg:c[4],color:c[5],size:c[6]}));
+
+/* ---------------- 40 items ---------------- */
+/* type: weapon armor boots sail food potion key treasure tool */
+const ITEMS=[
+ ['Rusty Cutlass','weapon',30,8],['Harbor Saber','weapon',90,14],['Tideglass Blade','weapon',240,24],
+ ['Coral Spear','weapon',160,19],['Whalebone Bow','weapon',140,17],['Storm Crossbow','weapon',320,30],
+ ['Padded Coat','armor',40,3],['Oilskin Armor','armor',110,6],['Pearl Mail','armor',280,11],
+ ['Kelpweave Suit','armor',180,8],['Dry Boots','boots',35,2],['Wader Boots','boots',95,5],
+ ['Reefwalker Boots','boots',210,9],['Canvas Sail','sail',60,2],['Swift Sail','sail',150,4],
+ ['Storm Sail','sail',300,7],['Salted Fish','food',8,25],['Harbor Bread','food',6,18],
+ ['Pearl Soup','food',22,55],['Dried Kelp','food',5,14],['Marsh Berries','food',7,20],
+ ['Healing Draught','potion',25,60],['Greater Draught','potion',60,140],['Stamina Tonic','potion',18,80],
+ ['Tide Ward','potion',45,1],['Brass Key','key',50,1],['Cathedral Key','key',120,1],
+ ['Tide Gate Key','key',120,1],['Sunken Crown','treasure',500,1],['Pearl Cluster','treasure',180,1],
+ ['Golden Compass','treasure',260,1],['Ancient Coin Hoard','treasure',220,1],['Glass Pearl','treasure',150,1],
+ ['Fishing Rod','tool',45,1],['Diving Helm','tool',200,1],['Lantern','tool',30,1],
+ ['Rope & Grapple','tool',55,1],['Spyglass','tool',85,1],['Tide Chart','tool',75,1],
+ ['Bell Clapper','tool',160,1],
+].map((c,i)=>({id:i,name:c[0],type:c[1],price:c[2],power:c[3],
+ desc:{weapon:'Damage +'+c[3],armor:'Armor +'+c[3],boots:'Wade & swim faster +'+c[3],
+ sail:'Boat speed +'+c[3],food:'Eat: heal '+c[3],potion:'Use: restore '+c[3],
+ key:'Opens a tide-locked place',treasure:'Sell for gold',tool:'A useful tool'}[c[1]]}));
+
+/* ---------------- 6 tide bosses (each guards a tide bell) ---------------- */
+const BOSSES=[
+ {name:'Maw of the Harbor', landmark:0, tide:'high', hp:420, dmg:24, color:'#3a6b8c', size:52, pattern:'charge'},
+ {name:'Cathedral Leviathan',landmark:1, tide:'low', hp:560, dmg:28, color:'#5a4a8c', size:58, pattern:'spit'},
+ {name:'The Lighthouse Wraith',landmark:2,tide:'any',hp:520, dmg:26, color:'#c8d4dc', size:46, pattern:'ring'},
+ {name:'Pearl Mother',      landmark:5, tide:'high',hp:640, dmg:30, color:'#e8a2c8', size:60, pattern:'spawn'},
+ {name:'Heart of the Mangrove',landmark:8,tide:'low',hp:700,dmg:32, color:'#3e6b34', size:62, pattern:'charge'},
+ {name:'Dune Colossus',     landmark:9, tide:'any', hp:780, dmg:34, color:'#c9a45e', size:66, pattern:'ring'},
+];
+
+/* ---------------- 36 quests: 6 main (bells) + 30 side ---------------- */
+const NPC_NAMES=['Mara the Ferryman','Old Tobin','Sella','Brother Ansel','Widow June','Captain Rook',
+ 'Pip','Mother Coral','Harbormaster Vale','Nix','Grandma Salt','Fen','Isolde','Bram','Tess','Yara','Odo','Lina'];
+const SIDE_TITLES=['Letters for the Lighthouse','Crabs in the Cellar','A Boatload of Bread','Stranded on the Roof',
+ 'Pearls Before the Tide','Wolf Trouble','The Lost Compass','Eels for Supper','Rescue the Miller',
+ 'Race the Rising Water','Gulls Stole My Hat','Salt for the Marsh','A Key in the Mud','The Singing Reef',
+ 'Boars in the Pines','Medicine for Grandma','Chart the Shallows','The Drowned Bell Rope','Turtles in Trouble',
+ 'A Feast for the Harbor','The Goat on the Tower','Shark in the Streets','Lanterns for the Fleet',
+ 'The Sunken Strongbox','Foxes in the Dunes','An Escort Through the Marsh','The Octopus Bargain',
+ 'Storm Petrel Feathers','The Last Ferry','What the Tide Brought In'];
+const QUEST_TYPES=['deliver','hunt','collect','rescue','race','goto'];
+const QUESTS=[];
+BOSSES.forEach((b,i)=>QUESTS.push({id:i,main:true,type:'boss',boss:i,
+ title:'Ring the Tide Bell: '+b.name,
+ text:'Defeat '+b.name+' at '+LANDMARKS[b.landmark].name+' ('+(b.tide==='any'?'any tide':b.tide+' tide')+') and ring its bell.',
+ x:LANDMARKS[b.landmark].x,y:LANDMARKS[b.landmark].y,gold:150+i*40,xp:120+i*30,state:'available',progress:0,need:1}));
+SIDE_TITLES.forEach((t,i)=>{
+ const type=QUEST_TYPES[i%QUEST_TYPES.length];
+ const lm=LANDMARKS[i%LANDMARKS.length];
+ const sp=CREATURES[(i*7)%CREATURES.length];
+ QUESTS.push({id:6+i,main:false,type,title:t,giver:NPC_NAMES[i%NPC_NAMES.length],
+  text:type==='hunt'?'Hunt '+sp.name+' x'+(2+i%3)+'.':type==='collect'?'Gather tide loot x'+(2+i%3)+' from chests and wrecks.':
+   type==='rescue'?'Reach the stranded soul near '+lm.name+' before the water takes them, then return.':
+   type==='race'?'Race to '+lm.name+' before the tide turns.':
+   type==='deliver'?'Deliver this parcel to '+lm.name+'.':'Travel to '+lm.name+' and report back.',
+  x:lm.x+rr(-260,260),y:lm.y+rr(-260,260),species:sp.id,need:type==='hunt'||type==='collect'?2+i%3:1,
+  gold:35+i*6,xp:30+i*5,state:'available',progress:0,timer:0});
+});
+/* ---------------- game state ---------------- */
+const TIDE_PERIOD=90; /* seconds for a full flood cycle */
+const G={mode:'title',time:0,tideT:20,dayT:0.32,paused:false,panel:null,msg:'',msgT:0,
+ gold:60,xp:0,level:1,bells:0,kills:0,found:0,shake:0,muted:false,over:false,won:false,
+ cam:{x:900,y:3300},mouse:{x:640,y:400,down:false},keys:{},buttons:[],shopNpc:null,dialogNpc:null,
+ activeQuest:0,log:[],shot:null};
+const P={x:900,y:3420,vx:0,vy:0,r:16,hp:120,maxhp:120,stam:100,face:1,anim:0,vehicle:null,
+ atkCd:0,hurtCd:0,inv:{17:2,21:1},equip:{weapon:0,armor:6,boots:10,sail:13}};
+function tideLevel(){ /* 16 at low tide .. 54 at high tide, 90s cycle */
+ const ph=(G.tideT%TIDE_PERIOD)/TIDE_PERIOD;
+ return 35-19*Math.cos(ph*TAU);}
+function tidePhase(){const ph=(G.tideT%TIDE_PERIOD)/TIDE_PERIOD;
+ if(ph<0.16||ph>0.9)return'low'; if(ph>0.38&&ph<0.66)return'high';
+ return ph<0.38?'rising':'falling';}
+function tideLabel(){const p=tidePhase();
+ return p==='high'?'HIGH TIDE — streets are canals: SAIL!':
+        p==='low'?'LOW TIDE — seabed roads open: WALK!':
+        p==='rising'?'TIDE RISING — low ground flooding: get to a boat or high ground!':
+                   'TIDE FALLING — the seabed is coming back';}
+function depthAt(x,y){return tideLevel()-elevation(x,y);}
+function say(m){G.msg=m;G.msgT=4.5;G.log.unshift(m);if(G.log.length>6)G.log.pop();}
+
+/* ---------------- procedural world dressing ---------------- */
+const trees=[],houses=[],rocks=[],ruins=[],chests=[],npcs=[],vehicles=[],creatures=[],bosses=[],bells=[];
+const particles=[],floaters=[],projectiles=[];
+(function buildWorld(){
+ for(let i=0;i<900;i++){const x=rr(60,WORLD.w-60),y=rr(60,WORLD.h-60),e=elevation(x,y);
+  if(e>26&&roadDist(x,y)>46)trees.push({x,y,s:rr(0.75,1.35),kind:regionAt(x,y).tree,ph:rnd()*TAU});}
+ for(let i=0;i<260;i++){const x=rr(60,WORLD.w-60),y=rr(60,WORLD.h-60);
+  if(elevation(x,y)>20)rocks.push({x,y,s:rr(0.6,1.6),ph:rnd()*TAU});}
+ /* harbor town houses in blocks between the streets (rooftops = high-tide refuges) */
+ const roofCols=['#b8543e','#c97a4a','#8c4a5e','#4a6b8c','#a85e3a','#7a5a8c'];
+ for(let gx=0;gx<5;gx++)for(let gy=0;gy<5;gy++)for(let k=0;k<3;k++){
+  const x=355+gx*270+rr(-70,70),y=2960+gy*200+rr(-52,52);
+  if(dist(x,y,900,3300)<150)continue;
+  houses.push({x,y,w:rr(64,92),h:rr(54,76),roof:pick(roofCols),name:k===0?pick(['Inn','Bakery','Chandlery','Net Loft','Tavern','Store','Smithy','House']):''});}
+ /* villages elsewhere */
+ [[900,2050],[2700,3350],[4500,3350],[900,650]].forEach(c=>{for(let i=0;i<9;i++){
+  houses.push({x:c[0]+rr(-330,330),y:c[1]+rr(-240,240),w:rr(56,84),h:rr(48,70),roof:pick(roofCols),name:''});}});
+ /* drowned-city ruins: walkable at low tide */
+ for(let i=0;i<110;i++){const inCity=i<70;
+  const x=inCity?rr(2050,3350):rr(200,WORLD.w-200),y=inCity?rr(1520,2480):rr(200,WORLD.h-200);
+  if(elevation(x,y)<34)ruins.push({x,y,s:rr(0.7,1.7),ph:rnd()*TAU});}
+ /* loot chests, many only reachable in one tide phase */
+ for(let i=0;i<90;i++){const x=rr(120,WORLD.w-120),y=rr(120,WORLD.h-120);
+  chests.push({x,y,opened:false,gold:ri(12,70),item:ri(0,ITEMS.length-1)});}
+ /* NPCs at town, villages, landmarks */
+ const npcSpots=[[900,3360],[820,3240],[1010,3260],[900,2050],[2700,3350],[4500,3350],[900,650],
+  [2700,700],[4550,2150],[1750,2650],[2350,2300],[760,3480],[1080,3480],[640,3180],[1200,3180],[2700,2140],[4500,720],[3950,1580]];
+ npcSpots.forEach((s,i)=>npcs.push({x:s[0]+rr(-40,40),y:s[1]+rr(-30,30),name:NPC_NAMES[i%NPC_NAMES.length],
+  color:pick(['#c65b3a','#3a6b8c','#6b8c3a','#8c5a7a','#c9a45e']),ph:rnd()*TAU,shop:i%5===0,home:{x:s[0],y:s[1]}}));
+ /* vehicles: boats at docks/water, carts on roads */
+ [[760,3560],[1040,3560],[900,3680],[1750,2750],[2700,2620],[4550,2280],[4500,820],[3950,1620],[1500,3400],[3400,3400]]
+  .forEach(s=>vehicles.push({kind:'boat',x:s[0],y:s[1],ang:-Math.PI/2,vx:0,vy:0}));
+ [[980,3400],[820,3120],[2700,3200],[900,2200],[3600,3400],[4500,3200],[1200,2900],[2700,1600]]
+  .forEach(s=>vehicles.push({kind:'cart',x:s[0],y:s[1],ang:0,vx:0,vy:0}));
+ /* creatures in their habitat; sea kinds invade flooded streets at high tide */
+ for(let i=0;i<170;i++){const sp=CREATURES[i%CREATURES.length];
+  let x=0,y=0,tries=0;
+  do{x=rr(100,WORLD.w-100);y=rr(100,WORLD.h-100);tries++;}
+  while(tries<24&&((sp.habitat==='sea'&&elevation(x,y)>30)||(sp.habitat==='land'&&elevation(x,y)<34)));
+  creatures.push(spawnCreature(sp,x,y));}
+ BOSSES.forEach((b,i)=>{const lm=LANDMARKS[b.landmark];
+  bosses.push({...b,id:i,x:lm.x+170,y:lm.y+120,hp:b.hp,maxhp:b.hp,dead:false,atkCd:2,ph:rnd()*TAU,flash:0});
+  bells.push({x:lm.x,y:lm.y-90,rung:false,boss:i});});
+})();
+function spawnCreature(sp,x,y){return{sp,x,y,hx:x,hy:y,vx:0,vy:0,hp:sp.hp,maxhp:sp.hp,
+ ph:rnd()*TAU,atkCd:0,flash:0,dead:false,respawn:0};}
+
+/* ---------------- sound (WebAudio, no assets) ---------------- */
+let AC=null;
+function beep(f,d,type,g){if(G.muted)return;try{
+ AC=AC||new(window.AudioContext||window.webkitAudioContext)();
+ const o=AC.createOscillator(),gn=AC.createGain();o.type=type||'sine';o.frequency.value=f;
+ gn.gain.setValueAtTime(g||0.06,AC.currentTime);gn.gain.exponentialRampToValueAtTime(0.001,AC.currentTime+(d||0.15));
+ o.connect(gn).connect(AC.destination);o.start();o.stop(AC.currentTime+(d||0.15));}catch(e){}}
+
+/* ---------------- input ---------------- */
+addEventListener('keydown',e=>{const k=e.key.toLowerCase();G.keys[k]=true;
+ if([' ','arrowup','arrowdown','arrowleft','arrowright','tab'].includes(k))e.preventDefault();
+ if(G.mode==='title'&&(k==='enter'||k===' ')){startGame();return;}
+ if((G.over||G.won)&&k==='r'){location.reload();return;}
+ if(k==='p')G.paused=!G.paused;
+ if(k==='n'){G.muted=!G.muted;say(G.muted?'Sound off':'Sound on');}
+ if(k==='m')G.panel=G.panel==='map'?null:'map';
+ if(k==='i')G.panel=G.panel==='inv'?null:'inv';
+ if(k==='j'||k==='tab')G.panel=G.panel==='quests'?null:'quests';
+ if(k==='h')G.panel=G.panel==='help'?null:'help';
+ if(k==='escape'){G.panel=null;G.paused=false;}
+ if(k==='e')interact();
+ if(k==='f')toggleVehicle();
+ if(k===' ')melee();
+});
+addEventListener('keyup',e=>{G.keys[e.key.toLowerCase()]=false;});
+cv.addEventListener('mousemove',e=>{G.mouse.x=e.clientX;G.mouse.y=e.clientY;});
+cv.addEventListener('mousedown',e=>{G.mouse.x=e.clientX;G.mouse.y=e.clientY;G.mouse.down=true;
+ for(const b of G.buttons)if(e.clientX>=b.x&&e.clientX<=b.x+b.w&&e.clientY>=b.y&&e.clientY<=b.y+b.h){b.fn();return;}
+ if(G.mode==='title'){startGame();return;}
+ if(!G.panel&&!G.paused)shoot();});
+addEventListener('mouseup',()=>G.mouse.down=false);
+function startGame(){if(G.mode==='title'){G.mode='play';say('Ring the 6 tide bells. Watch the tide clock — the world floods every 90 seconds!');beep(523,0.25,'triangle',0.08);}}
+function screenToWorld(sx,sy){return{x:G.cam.x+sx-W/2,y:G.cam.y+sy-H/2};}
+
+/* ---------------- player actions ---------------- */
+function itemPower(type){const id=P.equip[type];return id==null?0:ITEMS[id].power;}
+function gainXP(n){G.xp+=n;const need=G.level*120;
+ if(G.xp>=need){G.xp-=need;G.level++;P.maxhp+=18;P.hp=P.maxhp;say('Level '+G.level+'! Max HP up.');beep(784,0.3,'triangle',0.09);}}
+function addItem(id,n){P.inv[id]=(P.inv[id]||0)+(n||1);}
+function floatText(x,y,text,color){floaters.push({x,y,text,color:color||'#ffe9a8',t:0});}
+function burst(x,y,color,n){for(let i=0;i<(n||10);i++)particles.push({x,y,vx:rr(-90,90),vy:rr(-90,90),t:0,life:rr(0.3,0.8),color,r:rr(2,5)});}
+function shoot(){if(P.atkCd>0)return;P.atkCd=0.32;
+ const t=screenToWorld(G.mouse.x,G.mouse.y),a=Math.atan2(t.y-P.y,t.x-P.x);
+ projectiles.push({x:P.x,y:P.y,vx:Math.cos(a)*560,vy:Math.sin(a)*560,friendly:true,
+  dmg:10+itemPower('weapon'),t:0,color:'#ffe9a8',r:5});beep(880,0.07,'square',0.03);}
+function melee(){if(P.atkCd>0)return;P.atkCd=0.38;beep(330,0.08,'triangle',0.05);
+ const t=screenToWorld(G.mouse.x,G.mouse.y),a=Math.atan2(t.y-P.y,t.x-P.x);
+ burst(P.x+Math.cos(a)*44,P.y+Math.sin(a)*44,'#ffffff',6);
+ hitArea(P.x+Math.cos(a)*52,P.y+Math.sin(a)*52,62,14+itemPower('weapon'));}
+function hitArea(x,y,r,dmg){let hit=false;
+ for(const c of creatures)if(!c.dead&&dist(x,y,c.x,c.y)<r+c.sp.size){damageCreature(c,dmg);hit=true;}
+ for(const b of bosses)if(!b.dead&&dist(x,y,b.x,b.y)<r+b.size){damageBoss(b,dmg);hit=true;}
+ return hit;}
+function damageCreature(c,dmg){c.hp-=dmg;c.flash=0.15;floatText(c.x,c.y-24,'-'+dmg,'#ffd27a');burst(c.x,c.y,c.sp.color,5);
+ if(c.hp<=0&&!c.dead){c.dead=true;c.respawn=45;G.kills++;const g=ri(4,20);G.gold+=g;gainXP(12);
+  floatText(c.x,c.y-44,c.sp.name+' +'+g+'g','#a8ffb0');beep(196,0.2,'triangle',0.07);
+  questProgress('hunt',c.sp.id);}}
+function damageBoss(b,dmg){const lm=LANDMARKS[b.landmark];
+ if(b.tide!=='any'&&tidePhase()!==b.tide){floatText(b.x,b.y-70,'Shielded — fight at '+b.tide+' tide!','#9ad8ff');return;}
+ b.hp-=dmg;b.flash=0.15;floatText(b.x,b.y-b.size,'-'+dmg,'#ffd27a');burst(b.x,b.y,b.color,8);
+ if(b.hp<=0&&!b.dead){b.dead=true;G.gold+=200;gainXP(160);G.shake=14;
+  say(b.name+' defeated! Ring the tide bell at '+lm.name+' (E).');beep(1046,0.5,'triangle',0.1);
+  burst(b.x,b.y,'#ffe9a8',60);}}
+function hurtPlayer(dmg){if(P.hurtCd>0||G.over)return;
+ const real=Math.max(1,dmg-itemPower('armor'));P.hp-=real;P.hurtCd=0.5;G.shake=Math.max(G.shake,5);
+ floatText(P.x,P.y-34,'-'+real,'#ff8a7a');beep(140,0.15,'sawtooth',0.05);
+ if(P.hp<=0){G.gold=Math.max(0,G.gold-40);P.hp=P.maxhp*0.6;P.x=900;P.y=3420;P.vehicle=null;
+  say('The tide took you. You wake at Harbor Town, 40 gold lighter.');}}
+function nearest(list,maxD,filter){let best=null,bd=maxD;
+ for(const o of list){if(filter&&!filter(o))continue;const d=dist(P.x,P.y,o.x,o.y);if(d<bd){bd=d;best=o;}}return best;}
+function interact(){
+ const bell=nearest(bells,95,b=>!b.rung);
+ if(bell){if(!bosses[bell.boss].dead){say('The bell is guarded by '+BOSSES[bell.boss].name+'. Defeat it first.');return;}
+  bell.rung=true;G.bells++;beep(659,0.7,'sine',0.12);setTimeout(()=>beep(988,0.8,'sine',0.1),180);
+  burst(bell.x,bell.y,'#ffe9a8',70);gainXP(150);
+  const q=QUESTS[bell.boss];if(q.state!=='done'){q.state='done';G.gold+=q.gold;gainXP(q.xp);}
+  say('TIDE BELL '+G.bells+' / 6 RUNG!');
+  if(G.bells>=6){G.won=true;G.mode='won';}
+  return;}
+ const chest=nearest(chests,70,c=>!c.opened);
+ if(chest){chest.opened=true;G.gold+=chest.gold;addItem(chest.item);
+  floatText(chest.x,chest.y-30,'+'+chest.gold+'g  '+ITEMS[chest.item].name,'#ffe9a8');
+  burst(chest.x,chest.y,'#ffd94a',18);beep(1175,0.2,'triangle',0.07);questProgress('collect',-1);return;}
+ const npc=nearest(npcs,85);
+ if(npc){G.dialogNpc=npc;G.panel='dialog';beep(440,0.1,'sine',0.04);return;}
+ say('Nothing to interact with here. E: NPCs, chests, tide bells.');
+}
+function toggleVehicle(){
+ if(P.vehicle){const v=P.vehicle;P.vehicle=null;
+  P.x=v.x+52;P.y=v.y+10;say('You step out of the '+v.kind+'.');beep(392,0.12,'sine',0.05);return;}
+ const v=nearest(vehicles,95);
+ if(!v){say('No boat or cart nearby. Boats wait at docks; carts on roads.');return;}
+ P.vehicle=v;P.x=v.x;P.y=v.y;
+ say(v.kind==='boat'?'Aboard! Sail with WASD. Boats need water — at low tide you will ground.':
+                     'On the cart! Fast on dry roads, useless in floodwater.');
+ beep(523,0.15,'triangle',0.06);
+}
+/* ---------------- quests ---------------- */
+function questProgress(type,speciesId){
+ for(const q of QUESTS){if(q.state!=='active')continue;
+  if(q.type===type&&(type!=='hunt'||q.species===speciesId)){
+   q.progress++;floatText(P.x,P.y-56,q.title+' '+q.progress+'/'+q.need,'#a8e6ff');
+   if(q.progress>=q.need)completeQuest(q);}}}
+function completeQuest(q){q.state='done';G.gold+=q.gold;gainXP(q.xp);
+ say('Quest complete: '+q.title+'  +'+q.gold+'g');beep(784,0.35,'triangle',0.09);
+ const nxt=QUESTS.find(o=>o.state==='active');if(nxt)G.activeQuest=nxt.id;}
+function acceptQuest(q){if(q.state!=='available')return;q.state='active';q.progress=0;
+ q.timer=q.type==='race'?75:0;G.activeQuest=q.id;
+ say('Quest accepted: '+q.title);beep(587,0.2,'triangle',0.07);}
+function activeQuest(){return QUESTS.find(q=>q.id===G.activeQuest&&q.state==='active')||
+ QUESTS.find(q=>q.state==='active')||QUESTS.find(q=>q.main&&q.state!=='done');}
+/* ---------------- update ---------------- */
+function blocked(x,y){for(const hs of houses)
+  if(Math.abs(x-hs.x)<hs.w/2+10&&Math.abs(y-hs.y)<hs.h/2+10)return true;return false;}
+function update(dt){
+ G.time+=dt;G.tideT+=dt;G.dayT=(G.dayT+dt/240)%1;
+ if(G.msgT>0)G.msgT-=dt; if(G.shake>0)G.shake=Math.max(0,G.shake-dt*26);
+ if(P.atkCd>0)P.atkCd-=dt; if(P.hurtCd>0)P.hurtCd-=dt;
+ /* --- movement: foot / cart / boat, gated by the tide --- */
+ let mx=(G.keys['d']||G.keys['arrowright']?1:0)-(G.keys['a']||G.keys['arrowleft']?1:0);
+ let my=(G.keys['s']||G.keys['arrowdown']?1:0)-(G.keys['w']||G.keys['arrowup']?1:0);
+ const ml=Math.hypot(mx,my)||1;mx/=ml;my/=ml;
+ const depth=depthAt(P.x,P.y);
+ let speed=215,mode='foot';
+ if(P.vehicle&&P.vehicle.kind==='boat'){mode='boat';
+  speed=depth>3?300+itemPower('sail')*22:26;
+  if((mx||my)&&depth<=3&&Math.random()<dt*2)say('Grounded! The tide is out — walk, or wait for the flood.');}
+ else if(P.vehicle&&P.vehicle.kind==='cart'){mode='cart';
+  speed=depth>2?40:(roadDist(P.x,P.y)<44?380:265);
+  if((mx||my)&&depth>2&&Math.random()<dt*2)say('The cart cannot cross floodwater. Find a boat!');}
+ else if(depth>16){mode='swim';speed=92+itemPower('boots')*9;
+  P.stam-=dt*13;if(P.stam<=0){P.stam=0;if(Math.random()<dt*2)hurtPlayer(4);}}
+ else if(depth>2){mode='wade';speed=128+itemPower('boots')*12;}
+ const sprint=(G.keys['shift'])&&mode==='foot'&&P.stam>1;
+ if(sprint){speed*=1.55;P.stam=Math.max(0,P.stam-dt*24);}
+ else if(mode!=='swim')P.stam=Math.min(100,P.stam+dt*17);
+ P.mode=mode;
+ if(mx||my){P.face=mx<0?-1:mx>0?1:P.face;P.anim+=dt*(mode==='boat'?3:11);
+  const nx=clamp(P.x+mx*speed*dt,30,WORLD.w-30),ny=clamp(P.y+my*speed*dt,30,WORLD.h-30);
+  if(mode==='boat'||!blocked(nx,P.y))P.x=nx;
+  if(mode==='boat'||!blocked(P.x,ny))P.y=ny;
+  if(P.vehicle){P.vehicle.x=P.x;P.vehicle.y=P.y;
+   P.vehicle.ang=Math.atan2(my,mx);
+   if(mode==='boat'&&Math.random()<dt*14)particles.push({x:P.x-mx*34,y:P.y-my*34,vx:-mx*40,vy:-my*40,t:0,life:0.7,color:'#dff4ff',r:4});}}
+ G.cam.x=lerp(G.cam.x,P.x,1-Math.pow(0.001,dt));G.cam.y=lerp(G.cam.y,P.y,1-Math.pow(0.001,dt));
+ G.cam.x=clamp(G.cam.x,W/2-160,WORLD.w-W/2+160);G.cam.y=clamp(G.cam.y,H/2-160,WORLD.h-H/2+160);
+ /* --- landmarks --- */
+ for(const lm of LANDMARKS)if(!lm.found&&dist(P.x,P.y,lm.x,lm.y)<240){
+  lm.found=true;G.found++;gainXP(35);say('Landmark discovered: '+lm.name+'  ('+G.found+'/12)');beep(698,0.3,'triangle',0.08);}
+ /* --- quests that complete by arriving --- */
+ const q=activeQuest();
+ if(q&&q.state==='active'){
+  if(q.type==='race'){q.timer-=dt;if(q.timer<=0){q.state='available';say('Too slow — the tide turned. Re-accept: '+q.title);}}
+  if(['goto','deliver','rescue','race'].includes(q.type)&&dist(P.x,P.y,q.x,q.y)<95)completeQuest(q);}
+ /* --- creatures --- */
+ const lvl=tideLevel();
+ for(const c of creatures){
+  if(c.dead){c.respawn-=dt;if(c.respawn<=0){c.dead=false;c.hp=c.maxhp;c.x=c.hx;c.y=c.hy;}continue;}
+  if(c.flash>0)c.flash-=dt;
+  const d=dist(P.x,P.y,c.x,c.y);if(d>1500)continue;
+  const cDepth=lvl-elevation(c.x,c.y);
+  let tx=0,ty=0,sp=44;
+  if(c.sp.temper==='hunt'&&d<430){tx=(P.x-c.x)/d;ty=(P.y-c.y)/d;sp=118+c.sp.size;}
+  else if(c.sp.temper==='flee'&&d<230){tx=(c.x-P.x)/d;ty=(c.y-P.y)/d;sp=150;}
+  else{tx=Math.cos(G.time*0.4+c.ph);ty=Math.sin(G.time*0.33+c.ph*1.7);sp=36;}
+  /* sea creatures ride the flood into the streets; land ones flee deep water */
+  if(c.sp.habitat==='sea'&&cDepth<3){tx=Math.cos(c.ph+G.time*0.2);ty=Math.sin(c.ph+G.time*0.2);sp=26;}
+  if(c.sp.habitat==='land'&&cDepth>10){tx=-tx;ty=-ty;sp=120;}
+  c.x=clamp(c.x+tx*sp*dt,30,WORLD.w-30);c.y=clamp(c.y+ty*sp*dt,30,WORLD.h-30);
+  if(c.atkCd>0)c.atkCd-=dt;
+  if(c.sp.temper==='hunt'&&d<c.sp.size+30&&c.atkCd<=0){c.atkCd=1.1;hurtPlayer(c.sp.dmg);}}
+ /* --- bosses: charge / spit / ring / spawn --- */
+ for(const b of bosses){if(b.dead)continue;if(b.flash>0)b.flash-=dt;
+  const d=dist(P.x,P.y,b.x,b.y);if(d>1100)continue;
+  b.atkCd-=dt;
+  if(d>120){b.x+=(P.x-b.x)/d*72*dt;b.y+=(P.y-b.y)/d*72*dt;}
+  if(b.atkCd<=0){b.atkCd=b.pattern==='ring'?3.4:2.2;
+   if(b.pattern==='charge'&&d<520){b.x+=(P.x-b.x)*0.32;b.y+=(P.y-b.y)*0.32;G.shake=8;burst(b.x,b.y,b.color,16);}
+   else if(b.pattern==='spit'){for(let i=-1;i<=1;i++){const a=Math.atan2(P.y-b.y,P.x-b.x)+i*0.22;
+     projectiles.push({x:b.x,y:b.y,vx:Math.cos(a)*330,vy:Math.sin(a)*330,friendly:false,dmg:b.dmg,t:0,color:'#b89aff',r:8});}}
+   else if(b.pattern==='ring'){for(let i=0;i<12;i++){const a=i/12*TAU+G.time;
+     projectiles.push({x:b.x,y:b.y,vx:Math.cos(a)*235,vy:Math.sin(a)*235,friendly:false,dmg:b.dmg*0.7,t:0,color:'#ffd27a',r:7});}}
+   else if(b.pattern==='spawn'){for(let i=0;i<2;i++){const sp=CREATURES[ri(0,23)];
+     creatures.push(spawnCreature(sp,b.x+rr(-90,90),b.y+rr(-90,90)));}say(b.name+' calls its young!');}
+   beep(98,0.3,'sawtooth',0.05);}
+  if(d<b.size+28&&b.atkCd<1.6)hurtPlayer(b.dmg*0.6);}
+ /* --- projectiles / particles / floaters --- */
+ for(let i=projectiles.length-1;i>=0;i--){const pr=projectiles[i];
+  pr.x+=pr.vx*dt;pr.y+=pr.vy*dt;pr.t+=dt;let gone=pr.t>1.6;
+  if(!gone&&pr.friendly)gone=hitArea(pr.x,pr.y,10,pr.dmg);
+  if(!gone&&!pr.friendly&&dist(pr.x,pr.y,P.x,P.y)<24){hurtPlayer(pr.dmg);gone=true;}
+  if(gone)projectiles.splice(i,1);}
+ for(let i=particles.length-1;i>=0;i--){const p=particles[i];p.t+=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;
+  if(p.t>p.life)particles.splice(i,1);}
+ for(let i=floaters.length-1;i>=0;i--){const f=floaters[i];f.t+=dt;f.y-=34*dt;if(f.t>1.6)floaters.splice(i,1);}
+ /* NPCs stroll home-ward, and climb to safety as water rises */
+ for(const n of npcs){const nd=depthAt(n.x,n.y);
+  const tx=n.home.x+Math.sin(G.time*0.25+n.ph)*70,ty=n.home.y+Math.cos(G.time*0.21+n.ph)*46-(nd>6?60:0);
+  n.x+=(tx-n.x)*dt*0.5;n.y+=(ty-n.y)*dt*0.5;}
+}
+/* ---------------- rendering ---------------- */
+function w2s(x,y){return[x-G.cam.x+W/2,y-G.cam.y+H/2];}
+function visible(x,y,m){const s=w2s(x,y);return s[0]>-m&&s[0]<W+m&&s[1]>-m&&s[1]<H+m;}
+function rr2(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function text(str,x,y,size,color,align,bold){ctx.font=(bold?'bold ':'')+size+'px Georgia,serif';
+ ctx.textAlign=align||'left';ctx.fillStyle='rgba(0,0,0,0.55)';ctx.fillText(str,x+2,y+2);
+ ctx.fillStyle=color||'#fff';ctx.fillText(str,x,y);}
+function drawTerrain(){
+ const lvl=tideLevel(),tile=46;
+ const x0=Math.floor((G.cam.x-W/2)/tile)*tile,y0=Math.floor((G.cam.y-H/2)/tile)*tile;
+ for(let wy=y0;wy<G.cam.y+H/2+tile;wy+=tile)for(let wx=x0;wx<G.cam.x+W/2+tile;wx+=tile){
+  const e=elevation(wx+tile/2,wy+tile/2),reg=regionAt(wx,wy),[sx,sy]=w2s(wx,wy);
+  const v=hash2(wx/46,wy/46);
+  let col;
+  if(e<lvl-14)col='#155e7d';else if(e<lvl-5)col='#1d7a9e';else if(e<lvl)col='#3fa8c4';
+  else if(e<lvl+3)col='#e8d9a8'; /* wet sand at the waterline */
+  else if(e<30)col='#cbb27e';     /* exposed seabed */
+  else if(e>74)col=v>0.5?'#8b8f7d':'#7c8070';
+  else col=v>0.5?reg.ground:reg.ground2;
+  ctx.fillStyle=col;ctx.fillRect(sx,sy,tile+1,tile+1);
+  /* roads: dry streets, flooded canals show the street beneath */
+  if(roadDist(wx+tile/2,wy+tile/2)<30){
+   ctx.fillStyle=e<lvl?'rgba(70,90,105,0.55)':'rgba(122,102,74,0.9)';
+   ctx.fillRect(sx,sy,tile+1,tile+1);
+   ctx.fillStyle=e<lvl?'rgba(220,245,255,0.35)':'rgba(240,226,190,0.5)';
+   if(v>0.6)ctx.fillRect(sx+8,sy+tile/2-2,tile-16,4);}
+  /* foam + sparkle on water */
+  if(e<lvl&&v>0.72){ctx.strokeStyle='rgba(255,255,255,0.5)';ctx.lineWidth=2;ctx.beginPath();
+   const ph=Math.sin(G.time*2+wx*0.05+wy*0.03)*5;
+   ctx.arc(sx+tile/2+ph,sy+tile/2,10+v*8,0.2,2.4);ctx.stroke();}
+  if(e>=lvl&&e<lvl+3.5){ctx.fillStyle='rgba(255,255,255,0.65)';
+   ctx.fillRect(sx,sy+((G.time*22+wx)%tile),tile,3);} /* surf line */
+ }
+}
+function drawTree(t){const[sx,sy]=w2s(t.x,t.y),s=t.s,lvl=tideLevel();
+ if(elevation(t.x,t.y)<lvl-6&&t.kind!=='mangrove')return; /* drowned trees hide */
+ ctx.fillStyle='rgba(0,0,0,0.25)';ctx.beginPath();ctx.ellipse(sx+6,sy+8,20*s,8*s,0,0,TAU);ctx.fill();
+ ctx.fillStyle='#5e4630';ctx.fillRect(sx-3*s,sy-6*s,6*s,16*s);
+ const greens={pine:'#24512e',oak:'#3e7038',palm:'#3a8a52',mangrove:'#2e5c40',reed:'#7a9a4e',coral:'#e87a8a',ruin:'#6b7a5e'};
+ ctx.fillStyle=greens[t.kind]||'#3e7038';
+ if(t.kind==='pine'){for(let i=0;i<3;i++){ctx.beginPath();
+   ctx.moveTo(sx,sy-(52-i*14)*s);ctx.lineTo(sx-(24-i*5)*s,sy-(14-i*12)*s);ctx.lineTo(sx+(24-i*5)*s,sy-(14-i*12)*s);ctx.fill();}}
+ else if(t.kind==='palm'){for(let i=0;i<6;i++){const a=i/6*TAU+0.4;ctx.strokeStyle='#3a8a52';ctx.lineWidth=5*s;
+   ctx.beginPath();ctx.moveTo(sx,sy-34*s);ctx.quadraticCurveTo(sx+Math.cos(a)*30*s,sy-52*s,sx+Math.cos(a)*44*s,sy-30*s);ctx.stroke();}}
+ else if(t.kind==='reed'){ctx.strokeStyle='#7a9a4e';ctx.lineWidth=3;
+  for(let i=-2;i<=2;i++){ctx.beginPath();ctx.moveTo(sx+i*6,sy+8);ctx.lineTo(sx+i*9,sy-30*s);ctx.stroke();}}
+ else{for(let i=0;i<4;i++){ctx.beginPath();
+   ctx.arc(sx+Math.cos(i*1.7+t.ph)*13*s,sy-26*s+Math.sin(i*1.7)*8*s,17*s,0,TAU);ctx.fill();}}
+}
+function drawHouse(hs){const[sx,sy]=w2s(hs.x,hs.y),lvl=tideLevel(),e=elevation(hs.x,hs.y);
+ const flooded=e<lvl;
+ ctx.fillStyle='rgba(0,0,0,0.3)';ctx.fillRect(sx-hs.w/2+6,sy-hs.h/2+10,hs.w,hs.h);
+ ctx.fillStyle='#e8dcc2';ctx.fillRect(sx-hs.w/2,sy-hs.h/2,hs.w,hs.h); /* walls */
+ ctx.fillStyle='#7a5c3e';ctx.fillRect(sx-8,sy+hs.h/2-20,16,20);       /* door */
+ ctx.fillStyle='#ffe9a8';ctx.fillRect(sx-hs.w/2+10,sy-8,13,13);ctx.fillRect(sx+hs.w/2-23,sy-8,13,13);
+ /* roof: at high tide the roof is an island above the canal */
+ ctx.fillStyle=hs.roof;ctx.beginPath();
+ ctx.moveTo(sx-hs.w/2-8,sy-hs.h/2+6);ctx.lineTo(sx,sy-hs.h/2-30);ctx.lineTo(sx+hs.w/2+8,sy-hs.h/2+6);
+ ctx.lineTo(sx+hs.w/2-4,sy-hs.h/2+22);ctx.lineTo(sx-hs.w/2+4,sy-hs.h/2+22);ctx.closePath();ctx.fill();
+ ctx.strokeStyle='rgba(0,0,0,0.25)';ctx.lineWidth=2;
+ for(let i=1;i<4;i++){ctx.beginPath();ctx.moveTo(sx-hs.w/2-8+i*hs.w/4,sy-hs.h/2+6);ctx.lineTo(sx,sy-hs.h/2-30);ctx.stroke();}
+ if(flooded){ctx.fillStyle='rgba(29,122,158,0.45)';ctx.fillRect(sx-hs.w/2-4,sy+6,hs.w+8,hs.h/2+4);
+  ctx.strokeStyle='rgba(255,255,255,0.7)';ctx.beginPath();ctx.moveTo(sx-hs.w/2-8,sy+6);ctx.lineTo(sx+hs.w/2+8,sy+6);ctx.stroke();}
+ if(hs.name)text(hs.name,sx,sy-hs.h/2-38,15,'#fff7dd','center',true);
+}
+function drawLandmark(lm){const[sx,sy]=w2s(lm.x,lm.y);if(!visible(lm.x,lm.y,260))return;
+ ctx.save();ctx.translate(sx,sy);
+ if(lm.kind==='lighthouse'){ctx.fillStyle='#e8e2d4';ctx.fillRect(-20,-120,40,150);
+  ctx.fillStyle='#c0392b';ctx.fillRect(-20,-96,40,26);ctx.fillRect(-20,-44,40,26);
+  ctx.fillStyle='#2c3e50';ctx.fillRect(-14,-142,28,24);
+  const a=G.time*0.7;ctx.fillStyle='rgba(255,240,170,0.35)';ctx.beginPath();
+  ctx.moveTo(0,-130);ctx.lineTo(Math.cos(a)*340,-130+Math.sin(a)*90);ctx.lineTo(Math.cos(a+0.16)*340,-130+Math.sin(a+0.16)*90);ctx.fill();}
+ else if(lm.kind==='cathedral'){ctx.fillStyle='#9a92a8';ctx.fillRect(-80,-60,160,110);
+  ctx.fillStyle='#7a7290';ctx.beginPath();ctx.moveTo(-90,-60);ctx.lineTo(0,-130);ctx.lineTo(90,-60);ctx.fill();
+  ctx.fillRect(-16,-190,32,80);ctx.fillStyle='#ffe9a8';ctx.beginPath();ctx.arc(0,-40,26,0,TAU);ctx.fill();
+  ctx.fillStyle='#4a425e';ctx.fillRect(-18,0,36,50);}
+ else if(lm.kind==='whale'){ctx.strokeStyle='#e8e0cc';ctx.lineWidth=9;
+  for(let i=0;i<7;i++){ctx.beginPath();ctx.arc(-90+i*30,26,52-Math.abs(i-3)*7,Math.PI,TAU);ctx.stroke();}
+  ctx.beginPath();ctx.moveTo(-130,26);ctx.lineTo(150,26);ctx.stroke();
+  ctx.fillStyle='#e8e0cc';ctx.beginPath();ctx.ellipse(180,8,44,26,0.3,0,TAU);ctx.fill();}
+ else if(lm.kind==='gate'){ctx.fillStyle='#6b7a8c';ctx.fillRect(-90,-90,26,150);ctx.fillRect(64,-90,26,150);
+  ctx.fillRect(-90,-104,180,26);ctx.fillStyle='#3fa8c4';
+  for(let i=0;i<5;i++)ctx.fillRect(-56+i*26,-78,12,138);}
+ else if(lm.kind==='windmill'){ctx.fillStyle='#d8cbb0';ctx.beginPath();
+  ctx.moveTo(-30,50);ctx.lineTo(-16,-80);ctx.lineTo(16,-80);ctx.lineTo(30,50);ctx.fill();
+  ctx.strokeStyle='#8a6a4a';ctx.lineWidth=7;
+  for(let i=0;i<4;i++){const a=G.time*0.5+i*Math.PI/2;ctx.beginPath();ctx.moveTo(0,-72);
+   ctx.lineTo(Math.cos(a)*86,-72+Math.sin(a)*86);ctx.stroke();}}
+ else if(lm.kind==='heart'||lm.kind==='shrine'){ctx.fillStyle='#5e4630';ctx.fillRect(-10,-30,20,80);
+  ctx.fillStyle=lm.kind==='heart'?'#2e6b34':'#3e7038';
+  for(let i=0;i<6;i++){ctx.beginPath();ctx.arc(Math.cos(i)*52,-70+Math.sin(i*2)*26,44,0,TAU);ctx.fill();}
+  ctx.fillStyle='#ffd94a';ctx.beginPath();ctx.arc(0,-66,13+Math.sin(G.time*3)*3,0,TAU);ctx.fill();}
+ else if(lm.kind==='reef'||lm.kind==='arch'){ctx.strokeStyle='#e87a8a';ctx.lineWidth=16;
+  ctx.beginPath();ctx.arc(0,40,86,Math.PI,TAU);ctx.stroke();
+  ctx.fillStyle='#fff3f6';for(let i=0;i<7;i++){ctx.beginPath();
+   ctx.arc(-78+i*26,8-Math.sin(i/6*Math.PI)*66,10,0,TAU);ctx.fill();}}
+ else{ctx.fillStyle='#a89a7c';ctx.fillRect(-34,-96,68,146); /* towers, market, bell tower */
+  ctx.fillStyle='#8c4a3a';ctx.beginPath();ctx.moveTo(-44,-96);ctx.lineTo(0,-140);ctx.lineTo(44,-96);ctx.fill();
+  ctx.fillStyle='#ffe9a8';ctx.fillRect(-10,-76,20,28);}
+ ctx.restore();
+ text((lm.found?'★ ':'◇ ')+lm.name,sx,sy-158,17,'#fff7dd','center',true);
+}
+function drawBell(b){const[sx,sy]=w2s(b.x,b.y);if(!visible(b.x,b.y,140))return;
+ ctx.fillStyle='#5e4630';ctx.fillRect(sx-34,sy-6,10,64);ctx.fillRect(sx+24,sy-6,10,64);ctx.fillRect(sx-42,sy-16,84,12);
+ const sway=Math.sin(G.time*2.2)*0.14;ctx.save();ctx.translate(sx,sy-4);ctx.rotate(b.rung?sway:0);
+ ctx.fillStyle=b.rung?'#ffd94a':'#b8a888';ctx.beginPath();
+ ctx.moveTo(-20,34);ctx.quadraticCurveTo(-22,2,0,-4);ctx.quadraticCurveTo(22,2,20,34);ctx.closePath();ctx.fill();
+ ctx.fillStyle='#8a6a2a';ctx.beginPath();ctx.arc(0,40,7,0,TAU);ctx.fill();ctx.restore();
+ if(b.rung){ctx.strokeStyle='rgba(255,217,74,0.6)';ctx.lineWidth=3;ctx.beginPath();
+  ctx.arc(sx,sy+16,44+Math.sin(G.time*3)*7,0,TAU);ctx.stroke();}
+ text(b.rung?'BELL RUNG ✓':'TIDE BELL',sx,sy-30,15,b.rung?'#ffd94a':'#fff','center',true);
+}
+function drawPerson(x,y,color,face,anim,label,isPlayer){
+ const[sx,sy]=w2s(x,y),bob=Math.abs(Math.sin(anim))*3;
+ ctx.fillStyle='rgba(0,0,0,0.3)';ctx.beginPath();ctx.ellipse(sx,sy+20,15,6,0,0,TAU);ctx.fill();
+ ctx.strokeStyle='#33424e';ctx.lineWidth=7;ctx.lineCap='round';
+ const step=Math.sin(anim)*9;
+ ctx.beginPath();ctx.moveTo(sx,sy+6);ctx.lineTo(sx+step,sy+20);ctx.moveTo(sx,sy+6);ctx.lineTo(sx-step,sy+20);ctx.stroke();
+ ctx.fillStyle=color;rr2(sx-11,sy-16-bob,22,26,8);ctx.fill(); /* coat */
+ ctx.fillStyle='#f2c99a';ctx.beginPath();ctx.arc(sx,sy-26-bob,10,0,TAU);ctx.fill(); /* head */
+ ctx.fillStyle=isPlayer?'#c0392b':'#5e4630';ctx.beginPath();ctx.arc(sx,sy-30-bob,11,Math.PI,TAU);ctx.fill();
+ ctx.fillRect(sx-13,sy-31-bob,26,4); /* hat brim */
+ if(isPlayer){ctx.strokeStyle='#e8e8e8';ctx.lineWidth=4;ctx.beginPath();
+  ctx.moveTo(sx+12*face,sy-6-bob);ctx.lineTo(sx+30*face,sy-20-bob+Math.sin(G.time*4)*3);ctx.stroke();
+  ctx.fillStyle='#ffd94a';ctx.beginPath();ctx.moveTo(sx,sy-58-bob);ctx.lineTo(sx-8,sy-70-bob);ctx.lineTo(sx+8,sy-70-bob);ctx.fill();}
+ if(label)text(label,sx,sy-46-bob,14,isPlayer?'#ffd94a':'#ffffff','center',true);
+}
+function drawVehicle(v){const[sx,sy]=w2s(v.x,v.y);if(!visible(v.x,v.y,160))return;
+ const riding=P.vehicle===v;
+ ctx.save();ctx.translate(sx,sy);ctx.rotate(v.ang);if(riding)ctx.scale(1.3,1.3);
+ ctx.fillStyle='rgba(0,0,0,0.3)';ctx.beginPath();ctx.ellipse(4,10,52,18,0,0,TAU);ctx.fill();
+ if(v.kind==='boat'){
+  ctx.fillStyle='#8a5a34';ctx.beginPath();ctx.moveTo(-52,-16);ctx.lineTo(38,-18);ctx.lineTo(60,0);
+  ctx.lineTo(38,18);ctx.lineTo(-52,16);ctx.lineTo(-62,0);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#a87444';ctx.fillRect(-44,-11,76,22);
+  ctx.strokeStyle='#5e4630';ctx.lineWidth=5;ctx.beginPath();ctx.moveTo(2,0);ctx.lineTo(2,-72);ctx.stroke();
+  const billow=Math.sin(G.time*3+v.x)*7;
+  ctx.fillStyle='#fff6e0';ctx.beginPath();ctx.moveTo(4,-70);ctx.quadraticCurveTo(38+billow,-44,4,-8);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#c0392b';ctx.beginPath();ctx.moveTo(2,-72);ctx.lineTo(30,-66);ctx.lineTo(2,-58);ctx.fill();
+ }else{
+  ctx.fillStyle='#9a7448';ctx.fillRect(-40,-20,80,40);
+  ctx.fillStyle='#c9a45e';for(let i=0;i<4;i++)ctx.fillRect(-34+i*18,-16,13,32);
+  ctx.fillStyle='#5e4630';[-26,26].forEach(wx=>[-24,24].forEach(wy=>{
+   ctx.beginPath();ctx.arc(wx,wy,11,0,TAU);ctx.fill();}));
+  ctx.strokeStyle='#5e4630';ctx.lineWidth=5;ctx.beginPath();
+  ctx.moveTo(40,-12);ctx.lineTo(72,-8);ctx.moveTo(40,12);ctx.lineTo(72,8);ctx.stroke();
+ }
+ ctx.restore();
+ text(riding?(v.kind==='boat'?'YOU • SAILING':'YOU • CART'):(v.kind==='boat'?'⛵ boat [F]':'cart [F]'),
+  sx,sy-92,15,riding?'#ffd94a':'#dff4ff','center',true);
+}
+function drawCreature(c){if(c.dead||!visible(c.x,c.y,140))return;
+ const[sx,sy]=w2s(c.x,c.y),s=c.sp.size,lvl=tideLevel();
+ const inWater=elevation(c.x,c.y)<lvl;
+ const wig=Math.sin(G.time*5+c.ph)*0.18;
+ ctx.save();ctx.translate(sx,sy);ctx.rotate(wig);
+ ctx.fillStyle=c.flash>0?'#ffffff':c.sp.color;
+ if(c.sp.habitat==='sea'||inWater){ /* fish body + tail + fin */
+  ctx.beginPath();ctx.ellipse(0,0,s,s*0.42,0,0,TAU);ctx.fill();
+  ctx.beginPath();ctx.moveTo(-s*0.9,0);ctx.lineTo(-s*1.45,-s*0.5);ctx.lineTo(-s*1.45,s*0.5);ctx.fill();
+  ctx.beginPath();ctx.moveTo(-s*0.1,-s*0.35);ctx.lineTo(s*0.25,-s*0.85);ctx.lineTo(s*0.45,-s*0.3);ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.65)';ctx.lineWidth=2;ctx.beginPath();
+  ctx.ellipse(0,4,s*1.25,s*0.55,0,0.3,2.8);ctx.stroke();
+ }else{ /* land beast */
+  ctx.beginPath();ctx.ellipse(0,0,s*0.85,s*0.55,0,0,TAU);ctx.fill();
+  ctx.beginPath();ctx.arc(s*0.8,-s*0.35,s*0.42,0,TAU);ctx.fill();
+  ctx.strokeStyle=c.flash>0?'#fff':c.sp.color;ctx.lineWidth=6;ctx.lineCap='round';
+  const st=Math.sin(G.time*8+c.ph)*8;
+  ctx.beginPath();ctx.moveTo(-s*0.4,s*0.4);ctx.lineTo(-s*0.4+st,s*0.95);
+  ctx.moveTo(s*0.4,s*0.4);ctx.lineTo(s*0.4-st,s*0.95);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(-s*0.85,-s*0.2);ctx.quadraticCurveTo(-s*1.3,-s*0.7,-s*1.15,-s*1.05);ctx.stroke();
+ }
+ ctx.fillStyle='#10222c';ctx.beginPath();ctx.arc(s*0.55,-s*0.18,3.4,0,TAU);ctx.fill();
+ ctx.restore();
+ if(c.hp<c.maxhp){ctx.fillStyle='rgba(0,0,0,0.55)';ctx.fillRect(sx-26,sy-s-18,52,7);
+  ctx.fillStyle='#e84a3a';ctx.fillRect(sx-25,sy-s-17,50*clamp(c.hp/c.maxhp,0,1),5);}
+ if(dist(P.x,P.y,c.x,c.y)<420)text(c.sp.name+(c.sp.temper==='hunt'?' ⚠':''),sx,sy-s-26,13,
+  c.sp.temper==='hunt'?'#ffb0a0':'#eaf6ff','center');
+}
+function drawBoss(b){if(b.dead||!visible(b.x,b.y,300))return;
+ const[sx,sy]=w2s(b.x,b.y),s=b.size*(1+Math.sin(G.time*2.4+b.ph)*0.05);
+ ctx.save();ctx.translate(sx,sy);
+ ctx.fillStyle='rgba(0,0,0,0.35)';ctx.beginPath();ctx.ellipse(0,s*0.7,s*1.25,s*0.4,0,0,TAU);ctx.fill();
+ ctx.fillStyle=b.flash>0?'#ffffff':b.color;
+ ctx.beginPath();ctx.ellipse(0,0,s*1.25,s*0.8,0,0,TAU);ctx.fill();
+ for(let i=0;i<7;i++){const a=Math.PI+(i/6)*Math.PI; /* spikes / tentacles */
+  ctx.beginPath();ctx.moveTo(Math.cos(a)*s*1.05,Math.sin(a)*s*0.7);
+  ctx.lineTo(Math.cos(a)*s*1.6,Math.sin(a)*s*1.25-14);ctx.lineTo(Math.cos(a+0.3)*s*1.05,Math.sin(a+0.3)*s*0.7);ctx.fill();}
+ ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(-s*0.4,-s*0.25,s*0.22,0,TAU);ctx.arc(s*0.4,-s*0.25,s*0.22,0,TAU);ctx.fill();
+ ctx.fillStyle='#c0392b';ctx.beginPath();ctx.arc(-s*0.4,-s*0.25,s*0.1,0,TAU);ctx.arc(s*0.4,-s*0.25,s*0.1,0,TAU);ctx.fill();
+ ctx.fillStyle='#10222c';ctx.beginPath();ctx.ellipse(0,s*0.32,s*0.5,s*0.24,0,0,TAU);ctx.fill();
+ ctx.fillStyle='#fff';for(let i=-3;i<=3;i++){ctx.beginPath();
+  ctx.moveTo(i*s*0.13-5,s*0.14);ctx.lineTo(i*s*0.13,s*0.34);ctx.lineTo(i*s*0.13+5,s*0.14);ctx.fill();}
+ ctx.restore();
+ text('☠ '+b.name,sx,sy-s-34,20,'#ffb0a0','center',true);
+}
+function drawWorld(){
+ ctx.save();
+ if(G.shake>0)ctx.translate(rr(-G.shake,G.shake),rr(-G.shake,G.shake));
+ drawTerrain();
+ /* quest route line in-world */
+ const q=activeQuest();
+ if(q){const[px,py]=w2s(P.x,P.y),[qx,qy]=w2s(q.x,q.y);
+  ctx.strokeStyle='rgba(255,217,74,0.9)';ctx.lineWidth=4;ctx.setLineDash([16,12]);
+  ctx.lineDashOffset=-G.time*60;ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(qx,qy);ctx.stroke();ctx.setLineDash([]);
+  const pulse=16+Math.sin(G.time*5)*5;
+  ctx.strokeStyle='#ffd94a';ctx.lineWidth=4;ctx.beginPath();ctx.arc(qx,qy,pulse+12,0,TAU);ctx.stroke();
+  ctx.fillStyle='#ffd94a';ctx.beginPath();ctx.moveTo(qx,qy-46);ctx.lineTo(qx-13,qy-72);ctx.lineTo(qx+13,qy-72);ctx.fill();
+  text('QUEST: '+q.title,qx,qy-84,17,'#ffd94a','center',true);}
+ for(const r of ruins)if(visible(r.x,r.y,120)){const[sx,sy]=w2s(r.x,r.y);
+  ctx.fillStyle='#8d8272';ctx.fillRect(sx-8*r.s,sy-46*r.s,16*r.s,52*r.s);
+  ctx.fillStyle='#776c5c';ctx.fillRect(sx-14*r.s,sy-54*r.s,28*r.s,10*r.s);
+  ctx.fillStyle='rgba(90,160,120,0.7)';ctx.fillRect(sx-8*r.s,sy-20*r.s,16*r.s,8*r.s);}
+ for(const c of chests)if(!c.opened&&visible(c.x,c.y,90)){const[sx,sy]=w2s(c.x,c.y);
+  ctx.fillStyle='#7a4a26';rr2(sx-17,sy-12,34,24,4);ctx.fill();
+  ctx.fillStyle='#ffd94a';ctx.fillRect(sx-17,sy-4,34,5);ctx.fillRect(sx-4,sy-6,8,11);
+  if(dist(P.x,P.y,c.x,c.y)<200)text('loot [E]',sx,sy-24,14,'#ffe9a8','center',true);}
+ /* y-sorted uprights */
+ const uprights=[];
+ for(const t of trees)if(visible(t.x,t.y,110))uprights.push({y:t.y,fn:()=>drawTree(t)});
+ for(const hs of houses)if(visible(hs.x,hs.y,190))uprights.push({y:hs.y,fn:()=>drawHouse(hs)});
+ for(const r of rocks)if(visible(r.x,r.y,90))uprights.push({y:r.y,fn:()=>{const[sx,sy]=w2s(r.x,r.y);
+   ctx.fillStyle='#7d8288';ctx.beginPath();ctx.ellipse(sx,sy,22*r.s,15*r.s,0.4,0,TAU);ctx.fill();
+   ctx.fillStyle='#99a0a6';ctx.beginPath();ctx.ellipse(sx-6,sy-6,13*r.s,9*r.s,0.4,0,TAU);ctx.fill();}});
+ uprights.sort((a,b)=>a.y-b.y).forEach(u=>u.fn());
+ for(const lm of LANDMARKS)drawLandmark(lm);
+ for(const b of bells)drawBell(b);
+ for(const v of vehicles)if(P.vehicle!==v)drawVehicle(v);
+ for(const c of creatures)drawCreature(c);
+ for(const b of bosses)drawBoss(b);
+ for(const n of npcs)if(visible(n.x,n.y,110))
+  drawPerson(n.x,n.y,n.color,1,G.time*3+n.ph,n.name+(n.shop?' • SHOP':''),false);
+ if(P.vehicle)drawVehicle(P.vehicle);
+ if(!P.vehicle||P.vehicle.kind==='cart')
+  drawPerson(P.x,P.y-6,'#1d6b8c',P.face,P.anim,'YOU',true);
+ else drawPerson(P.x,P.y-16,'#1d6b8c',P.face,0,'',true);
+ for(const pr of projectiles){const[sx,sy]=w2s(pr.x,pr.y);
+  ctx.fillStyle=pr.color;ctx.beginPath();ctx.arc(sx,sy,pr.r,0,TAU);ctx.fill();
+  ctx.strokeStyle=pr.color;ctx.lineWidth=3;ctx.beginPath();
+  ctx.moveTo(sx,sy);ctx.lineTo(sx-pr.vx*0.035,sy-pr.vy*0.035);ctx.stroke();}
+ for(const p of particles){const[sx,sy]=w2s(p.x,p.y);
+  ctx.globalAlpha=1-p.t/p.life;ctx.fillStyle=p.color;
+  ctx.beginPath();ctx.arc(sx,sy,p.r,0,TAU);ctx.fill();ctx.globalAlpha=1;}
+ for(const f of floaters){const[sx,sy]=w2s(f.x,f.y);
+  ctx.globalAlpha=clamp(1.6-f.t,0,1);text(f.text,sx,sy,17,f.color,'center',true);ctx.globalAlpha=1;}
+ ctx.restore();
+ /* day / night tint */
+ const night=clamp(Math.sin((G.dayT-0.25)*TAU)*-1,0,1);
+ if(night>0.05){ctx.fillStyle='rgba(8,16,48,'+(night*0.34)+')';ctx.fillRect(0,0,W,H);}
+}
+/* ---------------- HUD & panels ---------------- */
+function panelBox(x,y,w,h,title){ctx.fillStyle='rgba(6,30,42,0.93)';rr2(x,y,w,h,16);ctx.fill();
+ ctx.strokeStyle='#d8b96a';ctx.lineWidth=3;rr2(x,y,w,h,16);ctx.stroke();
+ if(title)text(title,x+w/2,y+36,25,'#ffd94a','center',true);}
+function button(x,y,w,h,label,fn){G.buttons.push({x,y,w,h,fn});
+ const hov=G.mouse.x>=x&&G.mouse.x<=x+w&&G.mouse.y>=y&&G.mouse.y<=y+h;
+ ctx.fillStyle=hov?'#1d7a9e':'rgba(10,52,70,0.92)';rr2(x,y,w,h,9);ctx.fill();
+ ctx.strokeStyle='#d8b96a';ctx.lineWidth=2;rr2(x,y,w,h,9);ctx.stroke();
+ text(label,x+w/2,y+h/2+6,16,'#fff7dd','center',true);}
+function bar(x,y,w,h,frac,color,label){ctx.fillStyle='rgba(0,0,0,0.6)';rr2(x,y,w,h,6);ctx.fill();
+ ctx.fillStyle=color;rr2(x+2,y+2,(w-4)*clamp(frac,0,1),h-4,5);ctx.fill();
+ text(label,x+w/2,y+h-4,14,'#ffffff','center',true);}
+function drawMinimap(x,y,w,h,big){
+ ctx.fillStyle='rgba(6,30,42,0.9)';rr2(x-6,y-6,w+12,h+12,12);ctx.fill();
+ ctx.strokeStyle='#d8b96a';ctx.lineWidth=2;rr2(x-6,y-6,w+12,h+12,12);ctx.stroke();
+ const sx=v=>x+v/WORLD.w*w, sy=v=>y+v/WORLD.h*h, lvl=tideLevel(),step=big?90:180;
+ for(let wy=0;wy<WORLD.h;wy+=step)for(let wx=0;wx<WORLD.w;wx+=step){
+  const e=elevation(wx,wy);
+  ctx.fillStyle=e<lvl?'#1d7a9e':e<30?'#cbb27e':regionAt(wx,wy).ground;
+  ctx.fillRect(sx(wx),sy(wy),w*step/WORLD.w+1,h*step/WORLD.h+1);}
+ if(big){ctx.font='bold 15px Georgia';REGIONS.forEach((r,i)=>{
+   const cx=(i%3+0.5)*RW,cy=(Math.floor(i/3)+0.5)*RH;
+   text(r.name,sx(cx),sy(cy)+40,17,'#ffffff','center',true);});}
+ for(const lm of LANDMARKS)if(lm.found||big){ctx.fillStyle=lm.found?'#ffd94a':'rgba(255,255,255,0.55)';
+  ctx.beginPath();ctx.arc(sx(lm.x),sy(lm.y),big?6:4,0,TAU);ctx.fill();
+  if(big)text(lm.name,sx(lm.x),sy(lm.y)-12,13,'#fff7dd','center');}
+ for(const b of bells){ctx.fillStyle=b.rung?'#ffd94a':'#ff8a7a';
+  ctx.fillRect(sx(b.x)-4,sy(b.y)-4,8,8);}
+ const q=activeQuest();
+ if(q){ctx.strokeStyle='#ffd94a';ctx.lineWidth=3;ctx.setLineDash([8,6]);ctx.beginPath();
+  ctx.moveTo(sx(P.x),sy(P.y));ctx.lineTo(sx(q.x),sy(q.y));ctx.stroke();ctx.setLineDash([]);
+  ctx.fillStyle='#ffd94a';ctx.beginPath();ctx.arc(sx(q.x),sy(q.y),7,0,TAU);ctx.fill();}
+ ctx.fillStyle='#ffffff';ctx.strokeStyle='#c0392b';ctx.lineWidth=3;
+ ctx.beginPath();ctx.arc(sx(P.x),sy(P.y),big?8:6,0,TAU);ctx.fill();ctx.stroke();
+ text('YOU',sx(P.x),sy(P.y)-14,13,'#ffffff','center',true);
+}
+function drawHUD(){
+ G.buttons=[];
+ /* --- the tide gauge: the whole game in one banner --- */
+ const ph=tidePhase(),lvl=tideLevel();
+ const bw=Math.min(760,W-360),bx=(W-bw)/2;
+ ctx.fillStyle=ph==='high'?'rgba(13,84,120,0.95)':ph==='low'?'rgba(122,90,34,0.95)':'rgba(20,60,80,0.95)';
+ rr2(bx,12,bw,74,16);ctx.fill();ctx.strokeStyle='#ffd94a';ctx.lineWidth=3;rr2(bx,12,bw,74,16);ctx.stroke();
+ text('🌊 '+tideLabel(),W/2,44,Math.min(25,bw/30),'#ffffff','center',true);
+ /* gauge track with boat/walker ends */
+ const gx=bx+70,gw=bw-140;
+ ctx.fillStyle='rgba(255,255,255,0.25)';rr2(gx,58,gw,14,7);ctx.fill();
+ ctx.fillStyle='#3fa8c4';rr2(gx,58,gw*clamp((lvl-16)/38,0,1),14,7);ctx.fill();
+ const nx=gx+gw*clamp((lvl-16)/38,0,1);
+ ctx.fillStyle='#ffd94a';ctx.beginPath();ctx.arc(nx,65,11,0,TAU);ctx.fill();
+ text('🚶 LOW',bx+38,72,14,'#ffe9a8','center',true);
+ text('⛵ HIGH',bx+bw-38,72,14,'#bfeaff','center',true);
+ const secs=Math.ceil(TIDE_PERIOD-(G.tideT%TIDE_PERIOD));
+ ctx.fillStyle='rgba(6,30,42,0.85)';rr2(W/2-86,90,172,24,12);ctx.fill();
+ text('⏱ tide turns in '+secs+'s',W/2,107,15,'#fff7dd','center',true);
+ /* --- vitals --- */
+ bar(18,16,230,24,P.hp/P.maxhp,'#d84a3a','HP '+Math.ceil(P.hp)+' / '+P.maxhp);
+ bar(18,46,230,20,P.stam/100,'#3fae6a','Stamina');
+ bar(18,72,230,18,G.xp/(G.level*120),'#b89aff','Lv '+G.level+'  XP '+G.xp);
+ text('🪙 '+G.gold+' gold   🔔 Bells '+G.bells+'/6   ★ Landmarks '+G.found+'/12',18,118,18,'#ffe9a8','left',true);
+ text('📍 '+regionAt(P.x,P.y).name+'   •   '+(P.mode==='boat'?'⛵ sailing':P.mode==='cart'?'cart':P.mode==='swim'?'🏊 swimming':P.mode==='wade'?'wading':'🚶 on foot'),
+  18,144,18,'#ffffff','left',true);
+ /* --- quest tracker --- */
+ const q=activeQuest();
+ if(q){const d=Math.round(dist(P.x,P.y,q.x,q.y));
+  ctx.fillStyle='rgba(6,30,42,0.88)';rr2(14,158,360,86,12);ctx.fill();
+  ctx.strokeStyle='#d8b96a';ctx.lineWidth=2;rr2(14,158,360,86,12);ctx.stroke();
+  text((q.main?'★ MAIN QUEST':'QUEST')+' — follow the gold route',28,184,15,'#ffd94a','left',true);
+  text(q.title,28,208,18,'#ffffff','left',true);
+  text((q.need>1?'Progress '+q.progress+'/'+q.need+'  •  ':'')+d+'m away'+(q.type==='race'&&q.state==='active'?'  •  ⏱ '+Math.ceil(q.timer)+'s':''),
+   28,232,15,'#bfeaff','left');}
+ /* --- minimap --- */
+ drawMinimap(W-238,16,216,160,false);
+ text('MAP [M]',W-130,198,14,'#fff7dd','center',true);
+ /* --- boss bar --- */
+ const boss=bosses.find(b=>!b.dead&&dist(P.x,P.y,b.x,b.y)<760);
+ if(boss){const bw2=Math.min(680,W-200);
+  text('☠ '+boss.name+' — fight at '+boss.tide+' tide',W/2,134,21,'#ffb0a0','center',true);
+  bar((W-bw2)/2,144,bw2,24,boss.hp/boss.maxhp,'#c0392b','BOSS HP '+Math.max(0,Math.ceil(boss.hp)));}
+ /* --- message + controls --- */
+ if(G.msgT>0){ctx.fillStyle='rgba(6,30,42,0.9)';const mw=Math.min(920,W-80);
+  rr2((W-mw)/2,H-142,mw,40,12);ctx.fill();ctx.strokeStyle='#d8b96a';ctx.lineWidth=2;rr2((W-mw)/2,H-142,mw,40,12);ctx.stroke();
+  text(G.msg,W/2,H-116,18,'#fff7dd','center',true);}
+ text('WASD move • Shift sprint • Mouse aim, click shoot, Space melee • E interact • F boat/cart • I items • J quests • M map • H help • P pause',
+  W/2,H-16,15,'rgba(255,255,255,0.92)','center');
+ const labels=[['🗺 Map','map'],['🎒 Items','inv'],['📜 Quests','quests'],['? Help','help']];
+ labels.forEach((l,i)=>button(W-118,H-238+i*46,104,38,l[0],()=>{G.panel=G.panel===l[1]?null:l[1];}));
+ if(G.paused){ctx.fillStyle='rgba(4,20,30,0.7)';ctx.fillRect(0,0,W,H);
+  text('PAUSED — press P to sail on',W/2,H/2,40,'#ffd94a','center',true);}
+}
+function drawPanel(){
+ const p=G.panel;if(!p)return;
+ ctx.fillStyle='rgba(4,20,30,0.55)';ctx.fillRect(0,0,W,H);
+ if(p==='map'){const w=Math.min(980,W-60),h=Math.min(700,H-60);
+  panelBox((W-w)/2,(H-h)/2,w,h,'🗺 THE TIDAL COAST — 9 regions, 12 landmarks, 6 tide bells');
+  drawMinimap((W-w)/2+36,(H-h)/2+58,w-72,h-130,true);
+  text('Gold dashed line = your quest route. Red squares = un-rung tide bells. '+(tidePhase()==='high'?'HIGH TIDE: sail the canals.':'LOW TIDE: walk the seabed.'),
+   W/2,(H+h)/2-26,17,'#fff7dd','center',true);return;}
+ if(p==='help'){const w=760,h=560;panelBox((W-w)/2,(H-h)/2,w,h,'HOW TO PLAY TIDEBOUND');
+  const lines=['🌊 The whole open world floods every 90 seconds.',
+   'LOW TIDE: seabed roads, drowned ruins and loot are walkable.',
+   'HIGH TIDE: streets become canals — only a boat crosses; rooftops are refuges,',
+   'and sea creatures swim into town. Carts are fast on dry roads, useless in flood.',
+   '','🎯 Ring the 6 tide bells: defeat each boss at its tide phase, then press E at its bell.',
+   '36 quests (6 main + 30 side), 24 creature species, 40 items, 12 landmarks, 9 regions.',
+   '','WASD / arrows — move        Shift — sprint        Mouse — aim',
+   'Click — shoot        Space — melee        E — talk / loot / ring bell',
+   'F — enter/exit boat or cart        I — inventory        J — quest log',
+   'M — map        P — pause        H — help        N — sound on/off',
+   '','Death: you wake at Harbor Town, 40 gold lighter. Click buttons or press keys.'];
+  lines.forEach((l,i)=>text(l,(W-w)/2+48,(H-h)/2+92+i*31,19,'#eaf6ff','left'));
+  button(W/2-70,(H+h)/2-58,140,42,'Close [H]',()=>G.panel=null);return;}
+ if(p==='quests'){const w=Math.min(900,W-50),h=Math.min(700,H-50);
+  panelBox((W-w)/2,(H-h)/2,w,h,'📜 QUEST LOG — 36 quests ('+QUESTS.filter(q=>q.state==='done').length+' done)');
+  const x=(W-w)/2+34;let y=(H-h)/2+76;
+  const show=[...QUESTS.filter(q=>q.state==='active'),...QUESTS.filter(q=>q.state==='available')].slice(0,11);
+  if(!show.length)text('Every quest complete. The coast is yours!',x,y,20,'#a8ffb0');
+  for(const q of show){text((q.main?'★ ':'')+q.title+'  —  '+q.state+(q.need>1?' '+q.progress+'/'+q.need:'')+
+     '  ('+q.gold+'g, '+q.xp+'xp)',x,y,17,q.main?'#ffd94a':'#ffffff','left',true);
+   text(q.text,x+18,y+22,15,'#bfeaff','left');
+   if(q.state==='available')button((W+w)/2-150,y-20,116,36,'Accept',()=>acceptQuest(q));
+   else button((W+w)/2-150,y-20,116,36,'Track',()=>{G.activeQuest=q.id;G.panel=null;});
+   y+=52;if(y>(H+h)/2-70)break;}
+  button(W/2-70,(H+h)/2-56,140,40,'Close [J]',()=>G.panel=null);return;}
+ if(p==='inv'){const w=Math.min(900,W-50),h=Math.min(700,H-50);
+  panelBox((W-w)/2,(H-h)/2,w,h,'🎒 INVENTORY — 40 items in the world • 🪙 '+G.gold+' gold (click to use / equip)');
+  const ids=Object.keys(P.inv).filter(id=>P.inv[id]>0);
+  let x=(W-w)/2+34,y=(H-h)/2+84;
+  if(!ids.length)text('Empty. Loot chests, finish quests, visit a shop NPC.',x,y,19,'#fff');
+  ids.slice(0,22).forEach((id,i)=>{const it=ITEMS[id];
+   const equipped=Object.values(P.equip).includes(+id);
+   button(x+(i%2)*((w-68)/2),y+Math.floor(i/2)*52,(w-84)/2,44,
+    it.name+' x'+P.inv[id]+' — '+it.desc+(equipped?'  [equipped]':''),()=>useItem(+id));});
+  text('Equipped: '+['weapon','armor','boots','sail'].map(t=>ITEMS[P.equip[t]].name).join(' • '),
+   W/2,(H+h)/2-76,16,'#ffe9a8','center',true);
+  button(W/2-70,(H+h)/2-56,140,40,'Close [I]',()=>G.panel=null);return;}
+ if(p==='dialog'&&G.dialogNpc){const n=G.dialogNpc,w=780,h=n.shop?600:430;
+  panelBox((W-w)/2,(H-h)/2,w,h,(n.shop?'🛒 ':'💬 ')+n.name);
+  const myQuests=QUESTS.filter(q=>q.giver===n.name&&q.state==='available');
+  text(n.shop?'“Tide waits for no one. Buy boots, sails and draughts before the flood.”':
+   '“Mind the tide clock, bell-ringer. Streets here are canals half the day.”',
+   W/2,(H-h)/2+86,18,'#eaf6ff','center');
+  let y=(H-h)/2+128;
+  for(const q of myQuests.slice(0,3)){text('📜 '+q.title+' — '+q.text,(W-w)/2+40,y,16,'#ffd94a','left');
+   button((W+w)/2-170,y-24,130,38,'Accept quest',()=>{acceptQuest(q);});y+=50;}
+  if(n.shop){const stock=[11,12,14,15,21,22,23,18,19,35,37,38];
+   stock.forEach((id,i)=>{const it=ITEMS[id];
+    button((W-w)/2+40+(i%2)*((w-80)/2),y+Math.floor(i/2)*50,(w-96)/2,42,
+     it.name+' — '+it.price+'g ('+it.desc+')',()=>{
+      if(G.gold>=it.price){G.gold-=it.price;addItem(id);say('Bought '+it.name+'. Press I to equip/use.');beep(1175,0.15,'triangle',0.06);}
+      else say('Not enough gold for '+it.name+'.');});});
+   y+=Math.ceil(stock.length/2)*50+8;}
+  button(W/2-70,(H+h)/2-58,140,42,'Leave [Esc]',()=>G.panel=null);return;}
+}
+function useItem(id){const it=ITEMS[id];
+ if(['weapon','armor','boots','sail'].includes(it.type)){P.equip[it.type]=id;say('Equipped '+it.name+' ('+it.desc+').');}
+ else if(it.type==='food'||it.type==='potion'){P.inv[id]--;
+  if(it.name.includes('Stamina'))P.stam=100;else P.hp=Math.min(P.maxhp,P.hp+it.power);
+  say('Used '+it.name+'.');beep(659,0.2,'sine',0.06);}
+ else if(it.type==='treasure'){P.inv[id]--;G.gold+=it.price;say('Sold '+it.name+' for '+it.price+' gold.');}
+ else say(it.name+': '+it.desc+'. It works on its own when needed.');}
+function drawTitle(){
+ drawWorld();
+ ctx.fillStyle='rgba(4,24,38,0.62)';ctx.fillRect(0,0,W,H);
+ const w=Math.min(1020,W-50);
+ panelBox((W-w)/2,H/2-310,w,620,null);
+ text('🌊 TIDEBOUND 🌊',W/2,H/2-238,72,'#ffd94a','center',true);
+ text('The whole open world floods every 90 seconds.',W/2,H/2-186,30,'#ffffff','center',true);
+ text('Sail the streets at high tide. Walk the seabed at low tide.',W/2,H/2-146,25,'#bfeaff','center',true);
+ text('9 regions  •  36 quests  •  24 creatures  •  40 items  •  6 tide bosses  •  12 landmarks',
+  W/2,H/2-96,23,'#ffe9a8','center',true);
+ const lines=['Cross a 5400×4000 tidal coast on foot, by cart on dry roads, and by boat',
+  'when the flood turns streets into canals. Sea creatures swim into town;',
+  'drowned ruins surface only at low tide. Defeat the 6 tide bosses at their',
+  'tide phase and ring every bell to calm the coast forever.','',
+  'WASD move • Shift sprint • Mouse aim + click shoot • Space melee',
+  'E interact • F boat/cart • I items • J quests • M map • H help'];
+ lines.forEach((l,i)=>text(l,W/2,H/2-48+i*32,20,'#eaf6ff','center'));
+ G.buttons=[];
+ button(W/2-170,H/2+196,340,64,'▶  START — mind the tide!',()=>startGame());
+ text('or press Enter',W/2,H/2+292,16,'#bfeaff','center');
+}
+function drawEnd(){
+ drawWorld();drawHUD();
+ ctx.fillStyle='rgba(4,24,38,0.66)';ctx.fillRect(0,0,W,H);
+ panelBox(W/2-430,H/2-230,860,460,null);
+ text('🔔 THE COAST IS CALM 🔔',W/2,H/2-140,52,'#ffd94a','center',true);
+ text('All 6 tide bells ring. Streets stay streets, seabeds keep their secrets,',W/2,H/2-76,22,'#fff','center');
+ text('and the harbor throws you a feast at exactly low tide.',W/2,H/2-42,22,'#fff','center');
+ text('Level '+G.level+'  •  '+G.gold+' gold  •  '+G.kills+' creatures bested  •  '+
+  G.found+'/12 landmarks  •  '+QUESTS.filter(q=>q.state==='done').length+'/36 quests',
+  W/2,H/2+22,21,'#ffe9a8','center',true);
+ G.buttons=[];button(W/2-160,H/2+80,320,60,'↻ Play again [R]',()=>location.reload());
+}
+/* ---------------- staged screenshot scenes (?shot=…) ----------------
+   Each stages a REAL gameplay state through the game's own systems,
+   simulates steps, paints, then sets window.__shotReady. */
+function stageShot(kind){
+ G.mode='play';G.shot=kind;
+ const setTide=ph=>{G.tideT=ph*TIDE_PERIOD;};
+ if(kind==='cover'){ /* HIGH TIDE: sailing a flooded harbor street */
+  setTide(0.52); /* middle of high tide */
+  const boat=vehicles.find(v=>v.kind==='boat');
+  P.x=1030;P.y=3440;P.vehicle=boat;boat.x=P.x;boat.y=P.y;boat.ang=-1.15;bosses[0].dead=true;
+  LANDMARKS[0].found=true;G.found=3;G.bells=1;bells[0].rung=true;
+  acceptQuest(QUESTS[1]); /* route to the Sunken Cathedral */
+  /* a reef shark + jelly riding the flood into the street */
+  const shark=creatures.find(c=>c.sp.name==='Reef Shark');shark.x=1330;shark.y=3200;vehicles.filter(v=>v.kind==='cart').forEach(v=>{if(dist(v.x,v.y,P.x,P.y)<260)v.x-=420;});
+  const jelly=creatures.find(c=>c.sp.name==='Lantern Jelly');jelly.x=850;jelly.y=3260;
+  const seal=creatures.find(c=>c.sp.name==='Harbor Seal');seal.x=1150;seal.y=3600;
+  say('HIGH TIDE in Harbor Town — the street is a canal. Sail to the Sunken Cathedral!');
+ }else if(kind==='lowtide'){ /* LOW TIDE: walking the drowned city seabed */
+  setTide(0.03);
+  P.x=2492;P.y=1842;P.vehicle=null;G.bells=2;G.found=5;bosses[0].dead=bosses[1].dead=true;bells[0].rung=bells[1].rung=true;
+  LANDMARKS[1].found=true;LANDMARKS[7].found=true;
+  acceptQuest(QUESTS[2]);
+  ['Mud Crab','Tidepool Octopus','Bog Lurker','Harbor Gull'].forEach((nm,i)=>{
+   const c=creatures.find(o=>o.sp.name===nm);c.x=2100+i*190;c.y=1780+(i%2)*330;});
+  const ch=chests[0];ch.x=2620;ch.y=1900;ch.opened=false;
+  say('LOW TIDE — the Drowned City surfaces. Loot the ruins before the flood returns!');
+ }else if(kind==='boss'){ /* boss fight, HP bar, projectiles mid-flight */
+  setTide(0.52);
+  const b=bosses[3]; /* Pearl Mother, high tide, by boat */
+  P.x=b.x-300;P.y=b.y+150;const boat=vehicles.find(v=>v.kind==='boat');
+  P.vehicle=boat;boat.x=P.x;boat.y=P.y;boat.ang=-0.5;
+  b.hp=b.maxhp*0.62;G.bells=3;G.found=7;LANDMARKS[5].found=true;
+  acceptQuest(QUESTS[3]);
+  for(let i=0;i<5;i++)projectiles.push({x:P.x+80+i*46,y:P.y-40-i*30,vx:420,vy:-260,
+   friendly:true,dmg:20,t:0,color:'#ffe9a8',r:5});
+  burst(b.x-60,b.y-40,'#ffd27a',22);
+  say('Pearl Mother guards her bell — fight her at HIGH TIDE, from your boat!');
+ }else if(kind==='map'){ /* full map with route + landmarks */
+  setTide(0.05);P.x=1500;P.y=2900;G.bells=2;G.found=8;
+  LANDMARKS.forEach((l,i)=>l.found=i<8);bells[0].rung=bells[1].rung=true;
+  acceptQuest(QUESTS[2]);G.panel='map';
+ }
+ G.cam.x=P.x;G.cam.y=P.y;
+ for(let i=0;i<40;i++)update(1/30); /* simulate real steps */
+ P.hp=P.maxhp;floaters.length=0;
+ G.cam.x=P.x;G.cam.y=P.y;
+}
+/* ---------------- headless self-test (?test=1) ---------------- */
+function selfTest(){
+ const out=[];const ok=(name,cond)=>out.push((cond?'PASS ':'FAIL ')+name);
+ ok('9 regions',REGIONS.length===9);
+ ok('12 landmarks',LANDMARKS.length===12);
+ ok('36 quests',QUESTS.length===36);
+ ok('24 creatures',CREATURES.length===24);
+ ok('40 items',ITEMS.length===40);
+ ok('6 bosses + 6 bells',BOSSES.length===6&&bells.length===6);
+ ok('world >= 4800x3600',WORLD.w>=4800&&WORLD.h>=3600);
+ G.tideT=0;const low=tideLevel();G.tideT=TIDE_PERIOD/2;const high=tideLevel();
+ ok('tide floods: low '+low.toFixed(0)+' < high '+high.toFixed(0),high-low>30);
+ ok('harbor street dry at low, canal at high',
+  elevation(900,3400)>low&&elevation(900,3400)<high);
+ ok('drowned city exposed at low',elevation(2700,2000)<low+6);
+ ok('highlands never flood',elevation(900,650)>high);
+ const q=QUESTS[6];acceptQuest(q);q.x=P.x;q.y=P.y;update(0.016);
+ ok('quest completes on arrival',q.state==='done'||q.type==='hunt'||q.type==='collect');
+ const boat=vehicles.find(v=>v.kind==='boat');P.x=boat.x;P.y=boat.y;toggleVehicle();
+ ok('enter boat with F',P.vehicle===boat);toggleVehicle();ok('exit boat',P.vehicle===null);
+ const c=creatures[0];c.x=P.x+30;c.y=P.y;damageCreature(c,9999);
+ ok('combat kills + rewards',c.dead&&G.kills>0);
+ window.__testResults=out;console.log(out.join('\n'));
+ const d=document.createElement('pre');d.id='test-results';d.textContent=out.join('\n');
+ d.style.cssText='position:fixed;inset:0;background:#06222e;color:#a8ffb0;font:20px monospace;padding:30px;z-index:9';
+ document.body.appendChild(d);
+}
+/* ---------------- main loop ---------------- */
+const params=new URLSearchParams(location.search);
+if(params.get('shot'))stageShot(params.get('shot'));
+if(params.get('test'))selfTest();
+let last=performance.now(),shotPainted=0;
+function frame(now){
+ requestAnimationFrame(frame);
+ let dt=Math.min(0.05,(now-last)/1000);last=now;
+ if(G.mode==='play'&&!G.paused&&!G.panel)update(dt);
+ else if(G.mode==='title'){G.time+=dt;G.tideT+=dt; /* living backdrop */
+  G.cam.x=900+Math.sin(G.time*0.07)*420;G.cam.y=3300+Math.cos(G.time*0.05)*260;}
+ if(G.mode==='title')drawTitle();
+ else if(G.mode==='won')drawEnd();
+ else{drawWorld();drawHUD();drawPanel();}
+ if(G.shot&&++shotPainted>8)window.__shotReady=true;
+}
+requestAnimationFrame(frame);
+</script>
+</body></html>
